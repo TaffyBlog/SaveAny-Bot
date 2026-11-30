@@ -7,6 +7,11 @@ on:
       - "docs/**"
   workflow_dispatch:
 
+# peaceiris/actions-gh-pages pushes to the gh-pages branch with GITHUB_TOKEN;
+# the default token is read-only, which makes git push fail with exit code 128.
+permissions:
+  contents: write
+
 jobs:
   deploy:
     runs-on: ubuntu-24.04
