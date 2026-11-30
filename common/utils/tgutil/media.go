@@ -2,10 +2,35 @@ package tgutil
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/gabriel-vasile/mimetype"
 	"github.com/gotd/td/tg"
+	"github.com/krau/SaveAny-Bot/common/utils/fsutil"
 )
+
+// GetOriginalFileName returns a Telegram-provided filename as one safe path
+// component.
+func GetOriginalFileName(media tg.MessageMediaClass) string {
+	v, ok := media.(*tg.MessageMediaDocument)
+	if !ok {
+		return ""
+	}
+	f, ok := v.Document.AsNotEmpty()
+	if !ok {
+		return ""
+	}
+	for _, attribute := range f.Attributes {
+		if name, ok := attribute.(*tg.DocumentAttributeFilename); ok {
+			name := strings.TrimSpace(name.GetFileName())
+			if name == "" {
+				return ""
+			}
+			return fsutil.SafeBaseName(name)
+		}
+	}
+	return ""
+}
 
 func GetMediaFileName(media tg.MessageMediaClass) (string, error) {
 	switch v := media.(type) {

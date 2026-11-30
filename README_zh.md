@@ -1,6 +1,6 @@
 <div align="center">
 
-# <img src="docs/static/logo.png" width="45" align="center"> Save Any Bot
+# <img src="docs/static/logo.svg" width="45" align="center"> Save Any Bot
 
 > **把 Telegram 上的文件转存到多种存储端**
 
@@ -20,19 +20,19 @@
 
 </div>
 
-## 🎯 特性
+## 特性
 
-- 支持文档/视频/图片/贴纸…甚至还有 [Telegraph](https://telegra.ph/)
-- 破解禁止保存的文件
+- 支持文档、视频、图片、贴纸及 [Telegraph](https://telegra.ph/) 图集
+- 支持转存受限频道中禁止转发与保存的内容
 - 批量下载
 - 流式传输
-- 多用户使用
-- 基于存储规则的自动整理
-- 监听并自动转存指定聊天的消息, 支持过滤
-- 在不同存储端之间转存文件
-- 集成 yt-dlp, 从所支持的网站下载并转存媒体文件
-- 集成 Aria2, 支持直链/磁力下载和转存
-- 使用 js 编写解析器插件以转存任意网站的文件
+- 多用户支持
+- 基于规则自动分类整理
+- 监听指定聊天并按过滤器自动转存
+- 存储端之间互相传输文件
+- 集成 yt-dlp，下载视频并转存
+- 集成 Aria2，支持直链与磁力链接转存
+- 支持编写 JavaScript 解析器插件扩展站点
 - 存储端支持:
   - Alist
   - S3
@@ -43,33 +43,13 @@
 
 ## 快速开始
 
-创建文件 `config.toml` 并填入以下内容:
-
-```toml
-[telegram]
-token = "" # 你的 Bot Token, 在 @BotFather 获取
-[telegram.proxy]
-# 启用代理连接 telegram
-enable = false
-url = "socks5://127.0.0.1:7890"
-
-[[storages]]
-name = "本地磁盘"
-type = "local"
-enable = true
-base_path = "./downloads"
-
-[[users]]
-id = 114514 # 你的 Telegram 账号 id
-storages = []
-blacklist = true
-```
-
-使用 Docker 运行 Save Any Bot:
+SaveAny-Bot 通过 Web 控制台配置。启动时挂载数据、下载和缓存目录：
 
 ```bash
 docker run -d --name saveany-bot \
-    -v ./config.toml:/app/config.toml \
+    -p 28080:28080 \
+    -e SAVEANY_LISTEN=0.0.0.0:28080 \
+    -v ./data:/app/data \
     -v ./downloads:/app/downloads \
     ghcr.io/taffyblog/saveany-bot:latest
 ```
@@ -83,6 +63,8 @@ docker run -d --name saveany-bot \
 如果这个项目对你有帮助, 你可以考虑通过以下方式赞助我:
 
 - [爱发电](https://afdian.com/a/unvapp)
+- TRON: `TDyuEkV6qChgFbMRtveLiLcGWrF5hEYLap`
+- EVM: `0xAB77832Ed3E17A5967A8bA3618A7c9bD022f548c`
 
 ## 鸣谢
 

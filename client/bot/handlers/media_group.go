@@ -5,8 +5,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/celestix/gotgproto/dispatcher"
-	"github.com/celestix/gotgproto/ext"
 	"github.com/charmbracelet/log"
 	"github.com/gotd/td/tg"
 	"github.com/krau/SaveAny-Bot/client/bot/handlers/utils/mediautil"
@@ -14,11 +12,14 @@ import (
 	"github.com/krau/SaveAny-Bot/client/bot/handlers/utils/shortcut"
 	"github.com/krau/SaveAny-Bot/common/i18n"
 	"github.com/krau/SaveAny-Bot/common/i18n/i18nk"
+	"github.com/krau/SaveAny-Bot/common/mediafilter"
 	"github.com/krau/SaveAny-Bot/config"
 	"github.com/krau/SaveAny-Bot/database"
 	"github.com/krau/SaveAny-Bot/pkg/tcbdata"
 	"github.com/krau/SaveAny-Bot/pkg/tfile"
 	"github.com/krau/SaveAny-Bot/storage"
+	"github.com/krau/mygotg/dispatcher"
+	"github.com/krau/mygotg/ext"
 )
 
 // mediaGroupKey uniquely identifies a media group by chat, sender, and group
@@ -58,13 +59,15 @@ func handleGroupMediaMessage(ctx *ext.Context, update *ext.Update, message *tg.M
 	mediaGroupHandler.SetupTimeout(max(config.C().Telegram.MediaGroupTimeout, 1))
 	logger := log.FromContext(ctx)
 	media := message.Media
-	supported := mediautil.IsSupported(media)
-	if !supported {
+	if !mediautil.IsSupported(media) {
 		logger.Warnf("[album] skip unsupported media chat=%d msg=%d type=%s",
 			update.EffectiveChat().GetID(), message.GetID(), media.TypeName())
 		return dispatcher.EndGroups
 	}
-	userId := update.GetUserChat().GetID()
+	if !mediafilter.Allowed(media) {
+		return dispatcher.EndGroups
+	}
+	userId := responsibleUserID(update)
 	userDB, err := database.GetUserByChatID(ctx, userId)
 	if err != nil {
 		return err
@@ -157,7 +160,7 @@ func isVideoFile(file tfile.TGFileMessage) bool {
 		return false
 	}
 	docMedia, ok := msg.Media.(*tg.MessageMediaDocument)
-	if !ok {
+	if !ok || docMedia.Document == nil {
 		return false
 	}
 	doc, ok := docMedia.Document.AsNotEmpty()
@@ -184,13 +187,6 @@ func processMediaGroup(ctx *ext.Context, update *ext.Update, key mediaGroupKey) 
 		return
 	}
 	logger.Debugf("Processing media group %d with %d items", key.groupID, len(items))
-	msgIDs := make([]int, 0, len(items))
-	for _, it := range items {
-		if m := it.Message(); m != nil {
-			msgIDs = append(msgIDs, m.GetID())
-		}
-	}
-	logger.Infof("[album] flush chat=%d grouped=%d count=%d msg_ids=%v", key.chatID, key.groupID, len(items), msgIDs)
 
 	received := len(items)
 	items, mode := filterAlbumItems(items)
@@ -198,11 +194,11 @@ func processMediaGroup(ctx *ext.Context, update *ext.Update, key mediaGroupKey) 
 		logger.Infof("[album] album_mode=%s kept %d of %d items", mode, len(items), received)
 	}
 	if len(items) == 0 {
-		ctx.Reply(update, ext.ReplyTextString(i18n.T(i18nk.BotMsgCommonErrorNoSavableFilesFound, nil)), nil)
+		logger.Warn("[album] all items filtered out by album_mode, nothing to save")
 		return
 	}
 
-	userId := update.GetUserChat().GetID()
+	userId := responsibleUserID(update)
 	msg, err := ctx.Reply(update, ext.ReplyTextString(i18n.T(i18nk.BotMsgMediaGroupInfoSavingFiles, nil)), nil)
 	if err != nil {
 		logger.Errorf("Failed to reply: %s", err)
@@ -212,10 +208,10 @@ func processMediaGroup(ctx *ext.Context, update *ext.Update, key mediaGroupKey) 
 	if stor != nil {
 		// In silent mode
 		if len(items) == 1 {
-			shortcut.CreateAndAddTGFileTaskWithEdit(ctx, userId, stor, "", items[0], msg.ID)
+			shortcut.CreateAndAddTGFileTaskWithEdit(ctx, userId, key.chatID, stor, "", items[0], msg.ID)
 			return
 		}
-		shortcut.CreateAndAddBatchTGFileTaskWithEdit(ctx, userId, stor, "", items, msg.ID)
+		shortcut.CreateAndAddBatchTGFileTaskWithEdit(ctx, userId, key.chatID, stor, "", items, msg.ID)
 		return
 	}
 
@@ -226,7 +222,7 @@ func processMediaGroup(ctx *ext.Context, update *ext.Update, key mediaGroupKey) 
 	})
 	if err != nil {
 		logger.Errorf("Failed to build storage selection keyboard: %s", err)
-		ctx.EditMessage(userId, &tg.MessagesEditMessageRequest{
+		ctx.EditMessage(key.chatID, &tg.MessagesEditMessageRequest{
 			ID: msg.ID,
 			Message: i18n.T(i18nk.BotMsgMediaGroupErrorBuildStorageSelectKeyboardFailed, map[string]any{
 				"Error": err.Error(),
@@ -234,7 +230,7 @@ func processMediaGroup(ctx *ext.Context, update *ext.Update, key mediaGroupKey) 
 		})
 		return
 	}
-	ctx.EditMessage(userId, &tg.MessagesEditMessageRequest{
+	ctx.EditMessage(key.chatID, &tg.MessagesEditMessageRequest{
 		ID: msg.ID,
 		Message: i18n.T(i18nk.BotMsgMediaGroupInfoGroupFoundFilesSelectStorage, map[string]any{
 			"Count": len(items),

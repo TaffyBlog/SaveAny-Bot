@@ -90,6 +90,9 @@ func (t *Task) processResource(ctx context.Context, resource parser.Resource) er
 		}
 		return req, nil
 	}
+	// Sanitize the remote-provided filename once, before any branch, so both
+	// the streaming and cached paths write to the same safe destination.
+	filename := fsutil.SafeBaseName(resource.Filename)
 	err := retry.Retry(func() error {
 		if t.stream {
 			// Stream mode: no local cache file, pipe the body straight to
@@ -112,10 +115,10 @@ func (t *Task) processResource(ctx context.Context, resource parser.Resource) er
 				}
 				return resp.ContentLength
 			}())
-			return t.Stor.Save(ctx, resp.Body, path.Join(t.StorPath, resource.Filename))
+			return t.Stor.Save(ctx, resp.Body, path.Join(t.StorPath, filename))
 		}
 		cachePath := filepath.Join(config.C().Temp.BasePath,
-			fmt.Sprintf("resource_%s_%s", t.ID, resource.Filename))
+			fmt.Sprintf("resource_%s_%s", t.ID, filename))
 		cacheFile, resumeOffset, openErr := fsutil.OpenResumeFile(cachePath)
 		if openErr != nil {
 			return fmt.Errorf("failed to open cache file for resource %s: %w", resource.URL, openErr)
@@ -172,7 +175,7 @@ func (t *Task) processResource(ctx context.Context, resource parser.Resource) er
 			if _, err := cacheFile.Seek(0, io.SeekStart); err != nil {
 				return fmt.Errorf("failed to seek cache file for resource %s: %w", resource.URL, err)
 			}
-			if err := t.Stor.Save(ctx, cacheFile, path.Join(t.StorPath, resource.Filename)); err != nil {
+			if err := t.Stor.Save(ctx, cacheFile, path.Join(t.StorPath, filename)); err != nil {
 				keepPartial = true
 				return fmt.Errorf("failed to save resource %s to storage: %w", resource.URL, err)
 			}
@@ -206,6 +209,14 @@ func (t *Task) processResource(ctx context.Context, resource parser.Resource) er
 			t.downloadedBytes.Add(-counted)
 			counted = 0
 			resumeOffset = 0
+			// The full body will be written from offset 0 now, so the old
+			// resumeOffset must not be counted in the expected total.
+			expectedTotal = 0
+			if resp.ContentLength > 0 {
+				expectedTotal = resp.ContentLength
+			} else if resource.Size > 0 {
+				expectedTotal = resource.Size
+			}
 		case resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent:
 			keepPartial = true
 			return fmt.Errorf("failed to download resource %s: %s", resource.URL, resp.Status)
@@ -256,7 +267,11 @@ func (t *Task) processResource(ctx context.Context, resource parser.Resource) er
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		return saveFile()
+		_, err = cacheFile.Seek(0, 0)
+		if err != nil {
+			return fmt.Errorf("failed to seek cache file for resource %s: %w", resource.URL, err)
+		}
+		return t.Stor.Save(ctx, cacheFile, path.Join(t.StorPath, filename))
 	}, retry.Context(ctx), retry.RetryTimes(uint(config.C().Retry)))
 	if ctx.Err() != nil {
 		return ctx.Err()

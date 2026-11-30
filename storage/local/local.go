@@ -2,19 +2,19 @@ package local
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/charmbracelet/log"
-	"github.com/duke-git/lancet/v2/fileutil"
 	"github.com/krau/SaveAny-Bot/common/utils/fsutil"
 	config "github.com/krau/SaveAny-Bot/config/storage"
 	"github.com/krau/SaveAny-Bot/pkg/enums/ctxkey"
 	storenum "github.com/krau/SaveAny-Bot/pkg/enums/storage"
 	"github.com/krau/SaveAny-Bot/pkg/storagetypes"
+	"github.com/rs/xid"
 )
 
 type Local struct {
@@ -51,60 +51,180 @@ func (l *Local) JoinStoragePath(path string) string {
 	return filepath.Join(l.config.BasePath, path)
 }
 
-func (l *Local) Save(ctx context.Context, r io.Reader, storagePath string) error {
-	l.logger.Infof("Saving file to %s", storagePath)
-	storagePath = filepath.Clean(storagePath)
-	if filepath.IsAbs(storagePath) {
-		return fmt.Errorf("local: storage path must be relative: %s", storagePath)
+func (l *Local) cleanStoragePath(storagePath string) (string, error) {
+	clean := filepath.Clean(storagePath)
+	if clean == "." {
+		clean = ""
 	}
-	if storagePath == ".." || strings.HasPrefix(storagePath, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("local: storage path escapes base directory: %s", storagePath)
+	if clean != "" && !filepath.IsLocal(clean) {
+		return "", fmt.Errorf("local: storage path escapes base directory: %s", storagePath)
 	}
+	return clean, nil
+}
 
-	candidate := l.JoinStoragePath(storagePath)
-	if overwrite, _ := ctx.Value(ctxkey.OverwriteExisting).(bool); !overwrite {
-		candidate = fsutil.UniquePath(l.config.BasePath, storagePath, l.existsPath, 1000)
-	}
-
-	absPath, err := filepath.Abs(candidate)
-	if err != nil {
-		return err
-	}
-	if err := fileutil.CreateDir(filepath.Dir(absPath)); err != nil {
-		return fmt.Errorf("failed to create directory: %w", err)
-	}
-	file, err := os.Create(absPath)
-	if err != nil {
-		return fmt.Errorf("failed to create file: %w", err)
-	}
-	defer func() {
-		if err := file.Close(); err != nil {
-			l.logger.Errorf("Failed to close file %s: %v", absPath, err)
+func (l *Local) openRoot(create bool) (*os.Root, error) {
+	if create {
+		if err := os.MkdirAll(l.config.BasePath, os.ModePerm); err != nil {
+			return nil, fmt.Errorf("failed to create local storage directory: %w", err)
 		}
-	}()
-	_, err = io.Copy(file, r)
+	}
+	root, err := os.OpenRoot(l.config.BasePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open local storage root: %w", err)
+	}
+	return root, nil
+}
+
+func (l *Local) Save(ctx context.Context, r io.Reader, storagePath string) error {
+	_, err := l.SaveWithPath(ctx, r, storagePath)
 	return err
 }
 
-func (l *Local) Exists(ctx context.Context, storagePath string) bool {
-	return l.existsPath(l.JoinStoragePath(storagePath))
+// SaveWithPath saves a file and returns its actual storage-relative path after
+// conflict resolution.
+func (l *Local) SaveWithPath(ctx context.Context, r io.Reader, storagePath string) (string, error) {
+	l.logger.Infof("Saving file to %s", storagePath)
+	clean, err := l.cleanStoragePath(storagePath)
+	if err != nil {
+		return "", err
+	}
+	if clean == "" {
+		return "", fmt.Errorf("local: storage path is empty")
+	}
+	root, err := l.openRoot(true)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	overwrite, _ := ctx.Value(ctxkey.OverwriteExisting).(bool)
+	if !overwrite {
+		clean, err = fsutil.UniquePath("", clean, func(candidate string) (bool, error) {
+			return l.existsPathE(root, candidate)
+		}, 1000)
+		if err != nil {
+			return "", err
+		}
+	}
+	if err := root.MkdirAll(filepath.Dir(clean), os.ModePerm); err != nil {
+		return "", fmt.Errorf("failed to create directory: %w", err)
+	}
+	// Write beside the target and rename, so a failed copy never leaves a
+	// truncated file under the final name.
+	tempFile, tempPath, err := l.createTempFile(root, filepath.Dir(clean), filepath.Base(clean))
+	if err != nil {
+		return "", fmt.Errorf("failed to create file: %w", err)
+	}
+	removeTemp := true
+	defer func() {
+		if removeTemp {
+			if err := root.Remove(tempPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				l.logger.Warnf("Failed to remove temporary file %s: %v", tempPath, err)
+			}
+		}
+	}()
+	if _, err := io.Copy(tempFile, r); err != nil {
+		return "", errors.Join(err, tempFile.Close())
+	}
+	if err := tempFile.Chmod(0o644); err != nil {
+		return "", errors.Join(err, tempFile.Close())
+	}
+	if err := tempFile.Close(); err != nil {
+		return "", err
+	}
+	if !overwrite {
+		// Link refuses to replace an existing file, closing the check-then-write
+		// race in UniquePath.
+		if err := root.Link(tempPath, clean); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return "", storagetypes.ErrAlreadyExists
+			}
+			return "", err
+		}
+		if err := root.Remove(tempPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		removeTemp = false
+		return clean, nil
+	}
+	if err := root.Rename(tempPath, clean); err != nil {
+		return "", err
+	}
+	removeTemp = false
+	return clean, nil
 }
 
-func (l *Local) existsPath(storagePath string) bool {
-	absPath, err := filepath.Abs(storagePath)
-	if err != nil {
-		return false
+func (l *Local) createTempFile(root *os.Root, dir, name string) (*os.File, string, error) {
+	for range 3 {
+		tempPath := filepath.Join(dir, "."+name+".part-"+xid.New().String())
+		file, err := root.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return file, tempPath, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
+		}
 	}
-	return fileutil.IsExist(absPath)
+	return nil, "", fmt.Errorf("failed to allocate a unique temporary file")
+}
+
+func (l *Local) Exists(ctx context.Context, storagePath string) (bool, error) {
+	clean, err := l.cleanStoragePath(storagePath)
+	if err != nil {
+		return false, err
+	}
+	root, err := l.openRoot(false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer root.Close()
+	return l.existsPathE(root, clean)
+}
+
+func (l *Local) existsPathE(root *os.Root, storagePath string) (bool, error) {
+	clean, err := l.cleanStoragePath(storagePath)
+	if err != nil {
+		return false, err
+	}
+	if clean == "" {
+		clean = "."
+	}
+	_, err = root.Stat(clean)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
 }
 
 // ListFiles implements StorageListable interface
 func (l *Local) ListFiles(ctx context.Context, dirPath string) ([]storagetypes.FileInfo, error) {
-	absPath := l.JoinStoragePath(dirPath)
-
-	entries, err := os.ReadDir(absPath)
+	clean, err := l.cleanStoragePath(dirPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read directory %s: %w", absPath, err)
+		return nil, err
+	}
+	if clean == "" {
+		clean = "."
+	}
+	root, err := l.openRoot(false)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open local storage root: %w", err)
+	}
+	defer root.Close()
+	dir, err := root.Open(clean)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read directory %s: %w", dirPath, err)
+	}
+	entries, readErr := dir.ReadDir(-1)
+	if closeErr := dir.Close(); readErr == nil {
+		readErr = closeErr
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("failed to read directory %s: %w", dirPath, readErr)
 	}
 
 	files := make([]storagetypes.FileInfo, 0, len(entries))
@@ -115,7 +235,10 @@ func (l *Local) ListFiles(ctx context.Context, dirPath string) ([]storagetypes.F
 			continue
 		}
 
-		filePath := filepath.Join(dirPath, entry.Name())
+		filePath := filepath.Join(clean, entry.Name())
+		if clean == "." {
+			filePath = entry.Name()
+		}
 		files = append(files, storagetypes.FileInfo{
 			Name:    entry.Name(),
 			Path:    filePath,
@@ -130,17 +253,25 @@ func (l *Local) ListFiles(ctx context.Context, dirPath string) ([]storagetypes.F
 
 // OpenFile implements StorageReadable interface
 func (l *Local) OpenFile(ctx context.Context, filePath string) (io.ReadCloser, int64, error) {
-	absPath := l.JoinStoragePath(filePath)
-
-	file, err := os.Open(absPath)
+	clean, err := l.cleanStoragePath(filePath)
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to open file %s: %w", absPath, err)
+		return nil, 0, err
+	}
+
+	root, err := l.openRoot(false)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer root.Close()
+	file, err := root.Open(clean)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to open file %s: %w", filePath, err)
 	}
 
 	stat, err := file.Stat()
 	if err != nil {
 		file.Close()
-		return nil, 0, fmt.Errorf("failed to stat file %s: %w", absPath, err)
+		return nil, 0, fmt.Errorf("failed to stat file %s: %w", filePath, err)
 	}
 
 	return file, stat.Size(), nil

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -84,6 +85,18 @@ func OpenResumeFile(fp string) (*File, int64, error) {
 		return nil, 0, err
 	}
 	return &File{File: file}, fi.Size(), nil
+}
+
+// SafeBaseName reduces a remote-provided name to one safe filename component.
+func SafeBaseName(name string) string {
+	name = strings.ReplaceAll(name, "\\", "/")
+	name = path.Base(name)
+	name = NormalizePathname(name)
+	switch name {
+	case "", ".", "..":
+		return "file"
+	}
+	return name
 }
 
 func NormalizePathname(s string) string {

@@ -3,10 +3,12 @@ package tfile
 import (
 	"errors"
 	"fmt"
+	"strings"
 
-	"github.com/celestix/gotgproto/functions"
 	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/tg"
+	"github.com/krau/SaveAny-Bot/common/utils/fsutil"
+	"github.com/krau/mygotg/functions"
 )
 
 type TGFile interface {
@@ -87,8 +89,11 @@ func FromMedia(media tg.MessageMediaClass, client downloader.Client, opts ...TGF
 				break
 			}
 		}
+		if fileName = strings.TrimSpace(fileName); fileName != "" {
+			fileName = fsutil.SafeBaseName(fileName)
+		}
 		file := NewTGFile(
-			document.AsInputDocumentFileLocation(),
+			document.AsInputDocumentFileLocation(""),
 			client,
 			document.Size,
 			fileName,
